@@ -1,0 +1,56 @@
+name: Apply Supabase Migrations
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Type APPLY_BEENORAX_NOPLAG to authorize migrations"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    if: ${{ github.event.inputs.confirmation == 'APPLY_BEENORAX_NOPLAG' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Validate database secret
+        env:
+          DATABASE_URL: ${{ secrets.NOPLAG_DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::NOPLAG_DATABASE_URL secret is missing."
+            exit 1
+          fi
+          case "$DATABASE_URL" in
+            postgresql+psycopg://*) echo "Database URL format accepted." ;;
+            *) echo "::error::Expected postgresql+psycopg:// URL."; exit 1 ;;
+          esac
+          case "$DATABASE_URL" in
+            *wazsfweqdhzosccpqtso*) echo "Target project reference accepted." ;;
+            *) echo "::error::Database URL does not identify the intended Noplag project."; exit 1 ;;
+          esac
+
+      - name: Install dependencies
+        run: pip install -e .
+
+      - name: Apply migrations
+        env:
+          DATABASE_URL: ${{ secrets.NOPLAG_DATABASE_URL }}
+        run: alembic upgrade head
+
+      - name: Verify migration version
+        env:
+          DATABASE_URL: ${{ secrets.NOPLAG_DATABASE_URL }}
+        run: alembic current
