@@ -40,20 +40,21 @@ async def _seed_fingerprinted_corpus_doc(session: AsyncSession, tenant_id):
     await session.execute(
         sql_text(
             "INSERT INTO documents "
-            "(id, tenant_id, filename, extracted_text, char_length, source_type) "
-            "VALUES (:id, :t, :f, :x, :l, "
+            "(id, tenant_id, owner_user_id, filename, extracted_text, char_length, source_type) "
+            "VALUES (:id, :t, :owner, :f, :x, :l, "
             " CAST('user_upload' AS corpus_source_type))"
         ),
         {
             "id": doc_id,
             "t": tenant_id,
+            "owner": "test-user",
             "f": "printing-press.txt",
             "x": SOURCE_TEXT,
             "l": len(SOURCE_TEXT),
         },
     )
     await session.commit()
-    await fingerprint_document(doc_id, session)
+    await fingerprint_document(doc_id, session, tenant_id=tenant_id, owner_user_id="test-user")
     return doc_id
 
 

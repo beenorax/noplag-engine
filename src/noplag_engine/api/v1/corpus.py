@@ -37,7 +37,7 @@ from fastapi import (
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from noplag_engine.api.deps import get_session, get_tenant_id
+from noplag_engine.api.deps import Identity, get_session, get_tenant_id, require_identity
 from noplag_engine.api.v1.corpus_schemas import (
     CorpusDocument,
     CorpusDocumentDetail,
@@ -58,7 +58,7 @@ from noplag_engine.workflows.corpus import fingerprint_document
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_identity)])
 
 # Cap uploads well below memory pressure. 10 MiB comfortably holds a
 # book-length text-layer PDF; larger ingests arrive through the bulk
@@ -85,6 +85,7 @@ async def upload_document(
     response: Response,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
     storage: ObjectStorage = Depends(get_object_storage),
@@ -106,9 +107,9 @@ async def upload_document(
         await session.execute(
             sql_text(
                 f"SELECT {_METADATA_COLUMNS} FROM documents "
-                "WHERE sha256 = :sha256 AND tenant_id = :t"
+                "WHERE sha256 = :sha256 AND tenant_id = :t AND owner_user_id = :u"
             ),
-            {"sha256": sha256, "t": tenant_id},
+            {"sha256": sha256, "t": tenant_id, "u": identity.user_id},
         )
     ).one_or_none()
     if existing is not None:
@@ -135,15 +136,15 @@ async def upload_document(
     # Raw bytes go to object storage first; `source_uri` records where.
     # Keep the original bytes so a document can be re-extracted when the
     # extractors improve, without asking the user to re-upload.
-    source_uri = storage.put(f"{tenant_id}/{document_id}", data)
+    source_uri = storage.put(f"{tenant_id}/{identity.user_id}/{document_id}", data)
 
     await session.execute(
         sql_text(
             "INSERT INTO documents "
-            "(id, tenant_id, source_type, filename, "
+            "(id, tenant_id, owner_user_id, source_type, filename, "
             " mime_type, size_bytes, sha256, source_uri, extracted_text, "
             " char_length) "
-            "VALUES (:id, :tenant_id, "
+            "VALUES (:id, :tenant_id, :owner_user_id, "
             " CAST(:source_type AS corpus_source_type), :filename, "
             " :mime_type, :size_bytes, :sha256, :source_uri, "
             " :extracted_text, :char_length)"
@@ -151,6 +152,7 @@ async def upload_document(
         {
             "id": document_id,
             "tenant_id": tenant_id,
+            "owner_user_id": identity.user_id,
             "source_type": "user_upload",
             "filename": file.filename,
             "mime_type": mime_type,
@@ -165,12 +167,12 @@ async def upload_document(
 
     # The document lands 'pending'; kick off the fingerprint pass so it
     # becomes matchable without a manual step.
-    background_tasks.add_task(_fingerprint_in_background, document_id)
+    background_tasks.add_task(_fingerprint_in_background, document_id, tenant_id, identity.user_id)
 
-    return await _load_document(session, document_id)
+    return await _load_document(session, document_id, tenant_id, identity.user_id)
 
 
-async def _fingerprint_in_background(document_id: UUID) -> None:
+async def _fingerprint_in_background(document_id: UUID, tenant_id: UUID, owner_user_id: str) -> None:
     """Run `fingerprint_document` post-response in its own session.
 
     Mirrors the check pipeline's background-task pattern (FastAPI
@@ -182,7 +184,7 @@ async def _fingerprint_in_background(document_id: UUID) -> None:
     """
     try:
         async with get_sessionmaker()() as bg_session:
-            await fingerprint_document(document_id, bg_session)
+            await fingerprint_document(document_id, bg_session, tenant_id=tenant_id, owner_user_id=owner_user_id)
     except Exception:
         logger.exception("fingerprinting failed for document %s", document_id)
 
@@ -194,6 +196,7 @@ async def _fingerprint_in_background(document_id: UUID) -> None:
 async def list_documents(
     limit: int = _DEFAULT_LIST_LIMIT,
     offset: int = 0,
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> CorpusDocumentListResponse:
@@ -209,8 +212,8 @@ async def list_documents(
 
     total = (
         await session.execute(
-            sql_text("SELECT count(*) FROM documents WHERE tenant_id = :t"),
-            {"t": tenant_id},
+            sql_text("SELECT count(*) FROM documents WHERE tenant_id = :t AND owner_user_id = :u"),
+            {"t": tenant_id, "u": identity.user_id},
         )
     ).scalar_one()
 
@@ -218,11 +221,11 @@ async def list_documents(
         await session.execute(
             sql_text(
                 f"SELECT {_METADATA_COLUMNS} FROM documents "
-                "WHERE tenant_id = :t "
+                "WHERE tenant_id = :t AND owner_user_id = :u "
                 "ORDER BY created_at DESC, id DESC "
                 "LIMIT :limit OFFSET :offset"
             ),
-            {"t": tenant_id, "limit": limit, "offset": offset},
+            {"t": tenant_id, "u": identity.user_id, "limit": limit, "offset": offset},
         )
     ).all()
 
@@ -240,6 +243,7 @@ async def list_documents(
 )
 async def get_document(
     document_id: UUID,
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> CorpusDocumentDetail:
@@ -247,9 +251,9 @@ async def get_document(
         await session.execute(
             sql_text(
                 f"SELECT {_METADATA_COLUMNS}, extracted_text "
-                "FROM documents WHERE id = :id AND tenant_id = :t"
+                "FROM documents WHERE id = :id AND tenant_id = :t AND owner_user_id = :u"
             ),
-            {"id": document_id, "t": tenant_id},
+            {"id": document_id, "t": tenant_id, "u": identity.user_id},
         )
     ).one_or_none()
     if row is None:
@@ -266,6 +270,7 @@ async def get_document(
 )
 async def delete_document(
     document_id: UUID,
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
     storage: ObjectStorage = Depends(get_object_storage),
@@ -273,8 +278,8 @@ async def delete_document(
     # FK CASCADE (documents → chunks) removes any fingerprints with the
     # row. A rowcount of 0 is the not-found case.
     result = await session.execute(
-        sql_text("DELETE FROM documents WHERE id = :id AND tenant_id = :t"),
-        {"id": document_id, "t": tenant_id},
+        sql_text("DELETE FROM documents WHERE id = :id AND tenant_id = :t AND owner_user_id = :u"),
+        {"id": document_id, "t": tenant_id, "u": identity.user_id},
     )
     if result.rowcount == 0:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "document not found")
@@ -282,7 +287,7 @@ async def delete_document(
     # Best-effort raw-bytes cleanup; the row is already gone, so a storage
     # error shouldn't fail the request — log and move on.
     try:
-        storage.delete(f"{tenant_id}/{document_id}")
+        storage.delete(f"{tenant_id}/{identity.user_id}/{document_id}")
     except OSError:
         logger.warning(
             "failed to delete stored object for document %s", document_id
@@ -291,14 +296,14 @@ async def delete_document(
 
 
 async def _load_document(
-    session: AsyncSession, document_id: UUID
+    session: AsyncSession, document_id: UUID, tenant_id: UUID, owner_user_id: str
 ) -> CorpusDocument:
     row = (
         await session.execute(
             sql_text(
-                f"SELECT {_METADATA_COLUMNS} FROM documents WHERE id = :id"
+                f"SELECT {_METADATA_COLUMNS} FROM documents WHERE id = :id AND tenant_id = :t AND owner_user_id = :u"
             ),
-            {"id": document_id},
+            {"id": document_id, "t": tenant_id, "u": owner_user_id},
         )
     ).one()
     return _row_to_metadata(row)

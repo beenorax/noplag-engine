@@ -141,45 +141,41 @@ async def fingerprint_document(
     session: AsyncSession,
     *,
     language: str | None = None,
+    tenant_id: UUID | None = None,
+    owner_user_id: str | None = None,
     commit: bool = True,
 ) -> FingerprintResult:
-    """Chunk + winnow a 'pending' document into `chunks`, flip its status.
+    """Fingerprint a platform or user-owned document."""
+    if tenant_id is not None and not owner_user_id:
+        raise ValueError("owner_user_id is required for tenant documents")
 
-    Idempotent: any existing chunks for the document are deleted first, so
-    a re-run (re-upload, re-index after a config change) rebuilds cleanly
-    rather than duplicating. On any failure the document is marked
-    'failed' and the exception re-raised so the caller (background task /
-    eval harness) can log it.
+    scope = (
+        "tenant_id IS NULL"
+        if tenant_id is None
+        else "tenant_id = :tenant_id AND owner_user_id = :owner_user_id"
+    )
+    params = {"id": document_id}
+    if tenant_id is not None:
+        params.update(tenant_id=tenant_id, owner_user_id=owner_user_id)
 
-    `language` is an optional ISO 639-1 hint: when the source language is
-    known (e.g. an English Wikipedia sample), pass it to skip per-document
-    detection — at corpus scale that's a meaningful CPU saving. When None,
-    the language is detected from the text (the upload path).
-
-    This function does no tenant scoping of its own; it operates on the
-    one document it's given.
-
-    `commit=False` makes the function transaction-neutral: it neither
-    commits on success nor runs the rollback / mark-'failed' recovery on
-    error — it just raises and leaves cleanup to the caller (used by
-    batched ingests, which isolate each document in a savepoint and commit
-    a whole batch at once).
-    """
     row = (
         await session.execute(
             sql_text(
-                "SELECT tenant_id, extracted_text FROM documents WHERE id = :id"
+                f"SELECT tenant_id, extracted_text FROM documents "
+                f"WHERE id = :id AND {scope}"
             ),
-            {"id": document_id},
+            params,
         )
     ).one_or_none()
     if row is None:
         raise ValueError(f"document {document_id} not found")
+
     if not row.extracted_text:
-        # Nothing to fingerprint — record the terminal failure rather than
-        # silently leaving the row 'pending' forever.
         if commit:
-            await _set_status(session, document_id, "failed")
+            await _set_status(
+                session, document_id, "failed",
+                tenant_id=tenant_id, owner_user_id=owner_user_id,
+            )
             await session.commit()
         raise ValueError(f"document {document_id} has no extracted_text")
 
@@ -187,6 +183,7 @@ async def fingerprint_document(
         cfg = get_fingerprint_config()
         if language is None:
             language = detect_language(row.extracted_text)
+
         chunks = chunk_document(
             row.extracted_text,
             sentences_per_chunk=cfg.sentences_per_chunk,
@@ -194,7 +191,6 @@ async def fingerprint_document(
             language=pysbd_language(language),
         )
 
-        # Idempotent rebuild: clear any prior chunks before re-inserting.
         await session.execute(
             sql_text("DELETE FROM chunks WHERE document_id = :id"),
             {"id": document_id},
@@ -205,6 +201,7 @@ async def fingerprint_document(
             fps = fingerprint(chunk.text, k=cfg.k, w=cfg.w)
             total_fps += len(fps)
             chunk_id = uuid4()
+
             await session.execute(
                 _INSERT_CHUNK,
                 {
@@ -227,19 +224,21 @@ async def fingerprint_document(
             sql_text(
                 "UPDATE documents "
                 "SET fingerprint_status = 'fingerprinted', language = :lang "
-                "WHERE id = :id"
+                f"WHERE id = :id AND {scope}"
             ),
-            {"id": document_id, "lang": language},
+            {**params, "lang": language},
         )
         if commit:
             await session.commit()
+
     except Exception:
-        # commit=False: the caller owns the transaction (savepoint) — just
-        # re-raise and let it roll back; don't touch the session here.
         if not commit:
             raise
         await session.rollback()
-        await _set_status(session, document_id, "failed")
+        await _set_status(
+            session, document_id, "failed",
+            tenant_id=tenant_id, owner_user_id=owner_user_id,
+        )
         await session.commit()
         raise
 
@@ -256,19 +255,28 @@ async def match_against_corpus(
     session: AsyncSession,
     *,
     tenant_id: UUID | None = None,
+    owner_user_id: str | None = None,
 ) -> list[CorpusMatch]:
-    """Match a stored document's text against the corpus, excluding itself.
+    """Match a stored document against its permitted corpus."""
+    if tenant_id is not None and not owner_user_id:
+        raise ValueError("owner_user_id is required for tenant documents")
 
-    Reuses the query pipeline (`run_check`) on the document's
-    `extracted_text`, with `exclude_document_id` set so the document's own
-    fingerprinted chunks don't produce a 100% self-match. Returns one
-    `CorpusMatch` per matched source document, sorted by overlap
-    descending.
-    """
+    scope = (
+        "tenant_id IS NULL"
+        if tenant_id is None
+        else "tenant_id = :tenant_id AND owner_user_id = :owner_user_id"
+    )
+    params = {"id": document_id}
+    if tenant_id is not None:
+        params.update(tenant_id=tenant_id, owner_user_id=owner_user_id)
+
     row = (
         await session.execute(
-            sql_text("SELECT extracted_text FROM documents WHERE id = :id"),
-            {"id": document_id},
+            sql_text(
+                f"SELECT extracted_text FROM documents "
+                f"WHERE id = :id AND {scope}"
+            ),
+            params,
         )
     ).one_or_none()
     if row is None:
@@ -280,6 +288,7 @@ async def match_against_corpus(
         row.extracted_text,
         session,
         tenant_id=tenant_id,
+        owner_user_id=owner_user_id,
         exclude_document_id=document_id,
     )
     return [
@@ -295,11 +304,29 @@ async def match_against_corpus(
 
 
 async def _set_status(
-    session: AsyncSession, document_id: UUID, status: str
+    session: AsyncSession,
+    document_id: UUID,
+    status: str,
+    *,
+    tenant_id: UUID | None = None,
+    owner_user_id: str | None = None,
 ) -> None:
+    if tenant_id is not None and not owner_user_id:
+        raise ValueError("owner_user_id is required for tenant documents")
+
+    scope = (
+        "tenant_id IS NULL"
+        if tenant_id is None
+        else "tenant_id = :tenant_id AND owner_user_id = :owner_user_id"
+    )
+    params = {"id": document_id, "s": status}
+    if tenant_id is not None:
+        params.update(tenant_id=tenant_id, owner_user_id=owner_user_id)
+
     await session.execute(
         sql_text(
-            "UPDATE documents SET fingerprint_status = :s WHERE id = :id"
+            f"UPDATE documents SET fingerprint_status = :s "
+            f"WHERE id = :id AND {scope}"
         ),
-        {"id": document_id, "s": status},
+        params,
     )

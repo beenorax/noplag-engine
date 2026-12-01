@@ -45,7 +45,7 @@ from sqlalchemy import bindparam
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from noplag_engine.api.deps import get_session, get_tenant_id
+from noplag_engine.api.deps import Identity, get_session, get_tenant_id, require_identity
 from noplag_engine.api.v1.schemas import (
     AlignedPassageJSON,
     CheckCreateRequest,
@@ -79,7 +79,7 @@ from noplag_engine.workflows.progress import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_identity)])
 
 
 @router.post(
@@ -90,12 +90,14 @@ router = APIRouter()
 async def create_check(
     body: CheckCreateRequest,
     background_tasks: BackgroundTasks,
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> CheckCreateResponse:
     return await _start_check(
         session=session,
         tenant_id=tenant_id,
+        owner_user_id=identity.user_id,
         query_text=body.query_text,
         language=body.language,
         title=_derive_title(body.query_text),
@@ -142,6 +144,7 @@ async def create_check_upload(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     language: str = Form("en"),
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> CheckCreateResponse:
@@ -189,6 +192,7 @@ async def create_check_upload(
     return await _start_check(
         session=session,
         tenant_id=tenant_id,
+        owner_user_id=identity.user_id,
         query_text=text,
         language=language,
         title=filename_title,
@@ -200,6 +204,7 @@ async def _start_check(
     *,
     session: AsyncSession,
     tenant_id: UUID,
+    owner_user_id: str,
     query_text: str,
     language: str,
     title: str | None = None,
@@ -209,13 +214,14 @@ async def _start_check(
     await session.execute(
         sql_text(
             "INSERT INTO checks "
-            "(id, tenant_id, status, title, query_text_length, word_count, "
+            "(id, tenant_id, owner_user_id, status, title, query_text_length, word_count, "
             " query_text) "
-            "VALUES (:id, :tenant_id, 'pending', :title, :qlen, :wc, :qtext)"
+            "VALUES (:id, :tenant_id, :owner_user_id, 'pending', :title, :qlen, :wc, :qtext)"
         ),
         {
             "id": check_id,
             "tenant_id": tenant_id,
+            "owner_user_id": owner_user_id,
             "title": title,
             "qlen": len(query_text),
             "wc": len(query_text.split()),
@@ -231,6 +237,7 @@ async def _start_check(
         check_id,
         query_text,
         tenant_id,
+        owner_user_id,
         language,
     )
 
@@ -258,6 +265,7 @@ _PREVIEW_CHARS = 120
 async def list_checks(
     limit: int = _DEFAULT_LIST_LIMIT,
     offset: int = 0,
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> CheckListResponse:
@@ -276,8 +284,8 @@ async def list_checks(
 
     total = (
         await session.execute(
-            sql_text("SELECT count(*) FROM checks WHERE tenant_id = :t"),
-            {"t": tenant_id},
+            sql_text("SELECT count(*) FROM checks WHERE tenant_id = :t AND owner_user_id = :u"),
+            {"t": tenant_id, "u": identity.user_id},
         )
     ).scalar_one()
 
@@ -288,11 +296,11 @@ async def list_checks(
                 "  word_count, source_count, query_text, "
                 "  total_matched_chars, overall_similarity_pct, "
                 "  created_at, completed_at "
-                "FROM checks WHERE tenant_id = :t "
+                "FROM checks WHERE tenant_id = :t AND owner_user_id = :u "
                 "ORDER BY created_at DESC, id DESC "
                 "LIMIT :limit OFFSET :offset"
             ),
-            {"t": tenant_id, "limit": limit, "offset": offset},
+            {"t": tenant_id, "u": identity.user_id, "limit": limit, "offset": offset},
         )
     ).all()
 
@@ -330,6 +338,7 @@ async def list_checks(
 # path rather than parsing "stats" as a check UUID (422).
 @router.get("/stats", response_model=CheckStatsResponse)
 async def get_check_stats(
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> CheckStatsResponse:
@@ -354,9 +363,9 @@ async def get_check_stats(
                 "  ) AS sim_window, "
                 "  COALESCE(sum(word_count), 0) AS words, "
                 "  COALESCE(sum(source_count), 0) AS sources "
-                "FROM checks WHERE tenant_id = :t"
+                "FROM checks WHERE tenant_id = :t AND owner_user_id = :u"
             ),
-            {"t": tenant_id},
+            {"t": tenant_id, "u": identity.user_id},
         )
     ).one()
 
@@ -375,10 +384,11 @@ async def get_check_stats(
 @router.get("/{check_id}", response_model=CheckStatusResponse)
 async def get_check_status(
     check_id: UUID,
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> CheckStatusResponse:
-    row = await _load_check(session, check_id, tenant_id)
+    row = await _load_check(session, check_id, tenant_id, identity.user_id)
     return _check_row_to_status(row)
 
 
@@ -386,6 +396,7 @@ async def get_check_status(
 async def update_check(
     check_id: UUID,
     body: CheckUpdateRequest,
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> CheckStatusResponse:
@@ -396,7 +407,7 @@ async def update_check(
             status_code=status.HTTP_400_BAD_REQUEST, detail="no fields to update"
         )
 
-    await _load_check(session, check_id, tenant_id)
+    await _load_check(session, check_id, tenant_id, identity.user_id)
 
     title = (body.title or "").strip()
     if not title:
@@ -408,11 +419,11 @@ async def update_check(
     await session.execute(
         sql_text(
             "UPDATE checks SET title = :title "
-            "WHERE id = :id AND tenant_id = :tenant_id"
+            "WHERE id = :id AND tenant_id = :tenant_id AND owner_user_id = :owner_user_id"
         ),
-        {"id": check_id, "tenant_id": tenant_id, "title": title[:200]},
+        {"id": check_id, "tenant_id": tenant_id, "owner_user_id": identity.user_id, "title": title[:200]},
     )
-    row = await _load_check(session, check_id, tenant_id)
+    row = await _load_check(session, check_id, tenant_id, identity.user_id)
     await session.commit()
     return _check_row_to_status(row)
 
@@ -420,6 +431,7 @@ async def update_check(
 @router.delete("/{check_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_check(
     check_id: UUID,
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
@@ -427,10 +439,10 @@ async def delete_check(
     the FK)."""
     # 404 before deleting so the caller can distinguish "gone" from "never
     # existed" — _load_check raises 404 when the row isn't visible.
-    await _load_check(session, check_id, tenant_id)
+    await _load_check(session, check_id, tenant_id, identity.user_id)
     await session.execute(
-        sql_text("DELETE FROM checks WHERE id = :id AND tenant_id = :tenant_id"),
-        {"id": check_id, "tenant_id": tenant_id},
+        sql_text("DELETE FROM checks WHERE id = :id AND tenant_id = :tenant_id AND owner_user_id = :owner_user_id"),
+        {"id": check_id, "tenant_id": tenant_id, "owner_user_id": identity.user_id},
     )
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -439,10 +451,11 @@ async def delete_check(
 @router.get("/{check_id}/report", response_model=CheckReportResponse)
 async def get_check_report(
     check_id: UUID,
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> CheckReportResponse:
-    check_row = await _load_check(session, check_id, tenant_id)
+    check_row = await _load_check(session, check_id, tenant_id, identity.user_id)
     if check_row.status != "complete":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -478,8 +491,12 @@ async def _build_report_response(
     candidate_chunk_ids = {
         UUID(p["candidate_chunk_id"]) for r in rows for p in r.passages
     }
-    source_meta = await _fetch_source_metadata(session, source_ids)
-    chunk_texts = await _fetch_candidate_chunk_texts(session, candidate_chunk_ids)
+    source_meta = await _fetch_source_metadata(
+        session, source_ids, check_row.tenant_id, check_row.owner_user_id
+    )
+    chunk_texts = await _fetch_candidate_chunk_texts(
+        session, candidate_chunk_ids, check_row.tenant_id, check_row.owner_user_id
+    )
 
     sources: list[MatchedSourceJSON] = []
     unique_intervals: list[tuple[int, int]] = []
@@ -535,11 +552,12 @@ async def _build_report_response(
 @router.get("/{check_id}/progress")
 async def stream_progress(
     check_id: UUID,
+    identity: Identity = Depends(require_identity),
     tenant_id: UUID = Depends(get_tenant_id),
     session: AsyncSession = Depends(get_session),
 ) -> StreamingResponse:
     # Verify the check exists before opening an SSE subscription.
-    check_row = await _load_check(session, check_id, tenant_id)
+    check_row = await _load_check(session, check_id, tenant_id, identity.user_id)
     terminal_status = check_row.status if check_row.status in {"complete", "failed"} else None
 
     async def event_generator():
@@ -580,24 +598,38 @@ async def stream_progress(
 _REGION_PREVIEW_CHARS = 200
 
 _SOURCE_METADATA_SQL = sql_text(
-    "SELECT id, filename, source_url FROM documents WHERE id IN :ids"
+    "SELECT id, filename, source_url FROM documents WHERE id IN :ids "
+    "AND (tenant_id IS NULL OR "
+    "(tenant_id = :tenant_id AND owner_user_id = :owner_user_id) "
+    "OR :tenant_id IS NULL)"
 ).bindparams(bindparam("ids", expanding=True))
 
 # Text lives in the chunks_text side table; chunks stays narrow.
 _CANDIDATE_CHUNK_TEXTS_SQL = sql_text(
-    "SELECT chunk_id AS id, text FROM chunks_text WHERE chunk_id IN :ids"
+    "SELECT ct.chunk_id AS id, ct.text FROM chunks_text ct "
+    "JOIN chunks c ON c.id = ct.chunk_id "
+    "JOIN documents d ON d.id = c.document_id "
+    "WHERE ct.chunk_id IN :ids AND (d.tenant_id IS NULL OR "
+    "(d.tenant_id = :tenant_id AND d.owner_user_id = :owner_user_id) "
+    "OR :tenant_id IS NULL)"
 ).bindparams(bindparam("ids", expanding=True))
 
 
 async def _fetch_source_metadata(
-    session: AsyncSession, source_ids: set[UUID]
+    session: AsyncSession, source_ids: set[UUID],
+    tenant_id: UUID | None, owner_user_id: str | None
 ) -> dict[UUID, tuple[str | None, str | None]]:
     """Per matched source: (filename, source_url). The report prefers the URL
     (the real page for web-sourced corpus rows) and falls back to the filename."""
     if not source_ids:
         return {}
+    if tenant_id is not None and not owner_user_id:
+        raise ValueError("owner_user_id is required for report lookup")
     rows = (
-        await session.execute(_SOURCE_METADATA_SQL, {"ids": list(source_ids)})
+        await session.execute(_SOURCE_METADATA_SQL, {
+            "ids": list(source_ids), "tenant_id": tenant_id,
+            "owner_user_id": owner_user_id,
+        })
     ).all()
     return {row.id: (row.filename, row.source_url) for row in rows}
 
@@ -623,13 +655,19 @@ async def _corpus_source_count(session: AsyncSession) -> int | None:
 
 
 async def _fetch_candidate_chunk_texts(
-    session: AsyncSession, chunk_ids: set[UUID]
+    session: AsyncSession, chunk_ids: set[UUID],
+    tenant_id: UUID | None, owner_user_id: str | None
 ) -> dict[UUID, str]:
     if not chunk_ids:
         return {}
+    if tenant_id is not None and not owner_user_id:
+        raise ValueError("owner_user_id is required for report lookup")
     rows = (
         await session.execute(
-            _CANDIDATE_CHUNK_TEXTS_SQL, {"ids": list(chunk_ids)}
+            _CANDIDATE_CHUNK_TEXTS_SQL, {
+            "ids": list(chunk_ids), "tenant_id": tenant_id,
+            "owner_user_id": owner_user_id,
+        }
         )
     ).all()
     return {row.id: row.text for row in rows}
@@ -655,7 +693,7 @@ def _region_preview(
 
 
 async def _load_check(
-    session: AsyncSession, check_id: UUID, tenant_id: UUID
+    session: AsyncSession, check_id: UUID, tenant_id: UUID, owner_user_id: str
 ):
     result = await session.execute(
         sql_text(
@@ -663,9 +701,9 @@ async def _load_check(
             "  query_text, total_matched_chars, overall_similarity_pct, error_message, "
             "  coverage, coverage_reason, checked_chunks, total_chunks, "
             "  created_at, updated_at, completed_at "
-            "FROM checks WHERE id = :id AND tenant_id = :tenant_id"
+            "FROM checks WHERE id = :id AND tenant_id = :tenant_id AND owner_user_id = :owner_user_id"
         ),
-        {"id": check_id, "tenant_id": tenant_id},
+        {"id": check_id, "tenant_id": tenant_id, "owner_user_id": owner_user_id},
     )
     row = result.one_or_none()
     if row is None:
@@ -721,7 +759,7 @@ _STAGE_ORDER = {
 }
 
 
-async def _persist_stage(check_id: UUID, stage: str) -> None:
+async def _persist_stage(check_id: UUID, tenant_id: UUID, owner_user_id: str, stage: str) -> None:
     """Write the coarse pipeline `stage` to the check row for the progress
     poller. Advisory + best-effort: a failure only logs (the durable lifecycle
     is `status`). The stage-order guard keeps a task that lands late — these are
@@ -733,14 +771,15 @@ async def _persist_stage(check_id: UUID, stage: str) -> None:
         async with get_sessionmaker()() as session:
             await session.execute(
                 sql_text(
-                    "UPDATE checks SET stage = :stage WHERE id = :id AND ("
+                    "UPDATE checks SET stage = :stage WHERE id = :id "
+                    "AND tenant_id = :tenant_id AND owner_user_id = :owner_user_id AND ("
                     "  stage IS NULL OR :order > CASE stage"
                     "    WHEN 'chunking' THEN 1 WHEN 'fingerprinting' THEN 2"
                     "    WHEN 'retrieving' THEN 3 WHEN 'aligning' THEN 4"
                     "    WHEN 'assembling' THEN 5 WHEN 'complete' THEN 6"
                     "    ELSE 0 END)"
                 ),
-                {"id": check_id, "stage": stage, "order": _STAGE_ORDER[stage]},
+                {"id": check_id, "tenant_id": tenant_id, "owner_user_id": owner_user_id, "stage": stage, "order": _STAGE_ORDER[stage]},
             )
             await session.commit()
     except Exception:
@@ -753,6 +792,7 @@ async def _run_check_in_background(
     check_id: UUID,
     query_text: str,
     tenant_id: UUID,
+    owner_user_id: str,
     language: str,
 ) -> None:
     """Execute the pipeline + persist results + emit progress.
@@ -775,30 +815,31 @@ async def _run_check_in_background(
         if event.stage == last_stage["v"]:
             return
         last_stage["v"] = event.stage
-        task = asyncio.create_task(_persist_stage(check_id, event.stage))
+        task = asyncio.create_task(_persist_stage(check_id, tenant_id, owner_user_id, event.stage))
         stage_tasks.add(task)
         task.add_done_callback(stage_tasks.discard)
 
     sessionmaker = get_sessionmaker()
     try:
         async with sessionmaker() as session:
-            await _set_status(session, check_id, "running")
+            await _set_status(session, check_id, "running", tenant_id=tenant_id, owner_user_id=owner_user_id)
             report = await run_check(
                 query_text,
                 session,
                 tenant_id=tenant_id,
-                language=language,
+                owner_user_id=owner_user_id,
+            language=language,
                 progress_callback=progress_callback,
                 time_budget_s=_BUDGET_S,
             )
 
-            await _persist_results(session, check_id, report)
+            await _persist_results(session, check_id, report, tenant_id=tenant_id, owner_user_id=owner_user_id)
             await session.commit()
     except Exception as exc:
         logger.exception("check %s failed", check_id)
         async with sessionmaker() as session:
             await _set_status(
-                session, check_id, "failed", error_message=str(exc)
+                session, check_id, "failed", error_message=str(exc), tenant_id=tenant_id, owner_user_id=owner_user_id
             )
             await session.commit()
     finally:
@@ -811,24 +852,27 @@ async def _set_status(
     new_status: str,
     *,
     error_message: str | None = None,
+    tenant_id: UUID,
+    owner_user_id: str,
 ) -> None:
     if new_status == "failed":
         await session.execute(
             sql_text(
                 "UPDATE checks SET status = 'failed', error_message = :err, "
-                "completed_at = :now WHERE id = :id"
+                "completed_at = :now WHERE id = :id AND tenant_id = :tenant_id "
+                "AND owner_user_id = :owner_user_id"
             ),
-            {"id": check_id, "err": error_message, "now": datetime.now(UTC)},
+            {"id": check_id, "tenant_id": tenant_id, "owner_user_id": owner_user_id, "err": error_message, "now": datetime.now(UTC)},
         )
     else:
         await session.execute(
-            sql_text("UPDATE checks SET status = :s WHERE id = :id"),
-            {"id": check_id, "s": new_status},
+            sql_text("UPDATE checks SET status = :s WHERE id = :id AND tenant_id = :tenant_id AND owner_user_id = :owner_user_id"),
+            {"id": check_id, "tenant_id": tenant_id, "owner_user_id": owner_user_id, "s": new_status},
         )
     await session.commit()
 
 
-async def _persist_results(session, check_id, report) -> None:
+async def _persist_results(session, check_id, report, *, tenant_id: UUID, owner_user_id: str) -> None:
     """Write per-source rows + flip check to 'complete' in one transaction."""
     for source in report.sources:
         passages_json = [
@@ -870,10 +914,12 @@ async def _persist_results(session, check_id, report) -> None:
             "  checked_chunks = :cc, "
             "  total_chunks = :tc, "
             "  completed_at = :now "
-            "WHERE id = :id"
+            "WHERE id = :id AND tenant_id = :tenant_id AND owner_user_id = :owner_user_id"
         ),
         {
             "id": check_id,
+            "tenant_id": tenant_id,
+            "owner_user_id": owner_user_id,
             "tmc": report.total_matched_chars,
             "osp": report.overall_similarity_pct,
             "sc": len(report.sources),

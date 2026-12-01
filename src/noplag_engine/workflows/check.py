@@ -114,7 +114,12 @@ class CheckReport:
 # kept narrow so the GIN -> heap candidate fetch touches fewer bytes, and text is
 # read only for the top-K survivors keyed by chunk id.
 _FETCH_CHUNK_TEXTS_SQL = sql_text(
-    "SELECT chunk_id AS id, text FROM chunks_text WHERE chunk_id IN :ids"
+    "SELECT ct.chunk_id AS id, ct.text FROM chunks_text ct "
+    "JOIN chunks c ON c.id = ct.chunk_id "
+    "JOIN documents d ON d.id = c.document_id "
+    "WHERE ct.chunk_id IN :ids "
+    "AND (c.tenant_id IS NULL OR (c.tenant_id = :tenant_id "
+    "AND d.owner_user_id = :owner_user_id) OR :tenant_id IS NULL)"
 ).bindparams(bindparam("ids", expanding=True))
 
 # Candidate-text fetches are batched at this id-count so a large deduped
@@ -165,6 +170,7 @@ async def run_check(
     session: AsyncSession,
     *,
     tenant_id: UUID | None = None,
+    owner_user_id: str | None = None,
     language: str = "en",
     progress_callback: ProgressCallback | None = None,
     config: FingerprintConfig | None = None,
@@ -267,6 +273,7 @@ async def run_check(
             chunk_fps,
             session,
             tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
             exclude_document_id=exclude_document_id,
         )
         timing["retrieve"] += monotonic() - _tr
@@ -274,7 +281,10 @@ async def run_check(
         if batch:
             cand_ids = {c.chunk_id for cands in batch.values() for c in cands}
             _tf = monotonic()
-            texts = await _fetch_chunk_texts(session, list(cand_ids))
+            texts = await _fetch_chunk_texts(
+                session, list(cand_ids), tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+            )
             timing["fetch"] += monotonic() - _tf
             doc_of = {
                 c.chunk_id: c.document_id for cands in batch.values() for c in cands
@@ -370,6 +380,9 @@ def _noop_progress(_event: ProgressEvent) -> None:
 async def _fetch_chunk_texts(
     session: AsyncSession,
     chunk_ids: list[UUID],
+    *,
+    tenant_id: UUID | None = None,
+    owner_user_id: str | None = None,
 ) -> dict[UUID, str]:
     """Return `{chunk_id: text}` for the given IDs. Used by the workflow
     to pair L1 candidate IDs with the text the L0 aligner needs.
@@ -386,7 +399,11 @@ async def _fetch_chunk_texts(
     out: dict[UUID, str] = {}
     for start in range(0, len(chunk_ids), _FETCH_BATCH):
         batch = chunk_ids[start : start + _FETCH_BATCH]
-        result = await session.execute(_FETCH_CHUNK_TEXTS_SQL, {"ids": batch})
+        if tenant_id is not None and not owner_user_id:
+            raise ValueError("owner_user_id is required for tenant-scoped text retrieval")
+        result = await session.execute(_FETCH_CHUNK_TEXTS_SQL, {
+            "ids": batch, "tenant_id": tenant_id, "owner_user_id": owner_user_id
+        })
         out.update({row.id: row.text for row in result.all()})
     return out
 

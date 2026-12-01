@@ -49,7 +49,7 @@ async def test_attributes_and_scores_per_chunk():
     rows = [_Row(a, da, [1, 2, 9]), _Row(b, db, [3, 4]), _Row(c, dc, [5, 6])]
     # chunk0 fps {1,2,3}; chunk1 fps {3,4,5}; chunk2 empty.
     res = await retrieve_l1_candidates_batched(
-        [[1, 2, 3], [3, 4, 5], []], _StubSession(rows), tenant_id=uuid.uuid4()
+        [[1, 2, 3], [3, 4, 5], []], _StubSession(rows), tenant_id=uuid.uuid4(), owner_user_id="test-owner"
     )
     # chunk0: a shares {1,2}=2, b shares {3}=1 -> ranked by score desc
     assert [(x.chunk_id, x.score) for x in res[0]] == [(a, 2), (b, 1)]
@@ -62,13 +62,13 @@ async def test_attributes_and_scores_per_chunk():
 async def test_top_k_truncates_per_chunk():
     rows = [_Row(uuid.uuid4(), uuid.uuid4(), [i]) for i in range(10)]
     res = await retrieve_l1_candidates_batched(
-        [list(range(10))], _StubSession(rows), top_k=3, tenant_id=uuid.uuid4()
+        [list(range(10))], _StubSession(rows), top_k=3, tenant_id=uuid.uuid4(), owner_user_id="test-owner"
     )
     assert len(res[0]) == 3
 
 
 async def test_empty_input():
-    res = await retrieve_l1_candidates_batched([], _StubSession([]), tenant_id=uuid.uuid4())
+    res = await retrieve_l1_candidates_batched([], _StubSession([]), tenant_id=uuid.uuid4(), owner_user_id="test-owner")
     assert res == []
 
 

@@ -29,14 +29,22 @@ async def _insert_tenant(session: AsyncSession, name: str = "acct") -> UUID:
     return tenant_id
 
 
-async def _insert_document(session: AsyncSession, tenant_id: UUID) -> UUID:
+async def _insert_document(
+    session: AsyncSession,
+    tenant_id: UUID,
+    owner_user_id: str = "test-owner",
+) -> UUID:
     doc_id = uuid4()
     await session.execute(
         sql_text(
-            "INSERT INTO documents (id, tenant_id) "
-            "VALUES (:id, :tenant_id)"
+            "INSERT INTO documents (id, tenant_id, owner_user_id) "
+            "VALUES (:id, :tenant_id, :owner_user_id)"
         ),
-        {"id": doc_id, "tenant_id": tenant_id},
+        {
+            "id": doc_id,
+            "tenant_id": tenant_id,
+            "owner_user_id": owner_user_id,
+        },
     )
     return doc_id
 
@@ -89,7 +97,7 @@ async def test_no_matching_chunks_returns_empty(session: AsyncSession):
         chunk_index=0,
         fingerprints=[1, 2, 3],
     )
-    result = await retrieve_l1_candidates([100, 200, 300], session)
+    result = await retrieve_l1_candidates([100, 200, 300], session, tenant_id=tenant, owner_user_id="test-owner")
     assert result == []
 
 
@@ -103,7 +111,7 @@ async def test_single_match_correct_score(session: AsyncSession):
         chunk_index=0,
         fingerprints=[10, 20, 30, 40, 50],
     )
-    result = await retrieve_l1_candidates([20, 40, 999], session)
+    result = await retrieve_l1_candidates([20, 40, 999], session, tenant_id=tenant, owner_user_id="test-owner")
     assert len(result) == 1
     candidate = result[0]
     assert candidate.chunk_id == chunk
@@ -128,7 +136,7 @@ async def test_multiple_matches_sorted_by_score_desc(session: AsyncSession):
         session, document_id=doc, tenant_id=tenant, chunk_index=2,
         fingerprints=[1, 96, 95, 94],
     )
-    result = await retrieve_l1_candidates([1, 2, 3, 4, 5], session)
+    result = await retrieve_l1_candidates([1, 2, 3, 4, 5], session, tenant_id=tenant, owner_user_id="test-owner")
     assert [c.chunk_id for c in result] == [high, mid, low]
     assert [c.score for c in result] == [5, 3, 1]
 
@@ -145,7 +153,7 @@ async def test_tiebreak_by_chunk_id_asc(session: AsyncSession):
         session, document_id=doc, tenant_id=tenant, chunk_index=1,
         fingerprints=[1, 2, 3],
     )
-    result = await retrieve_l1_candidates([1, 2, 3], session)
+    result = await retrieve_l1_candidates([1, 2, 3], session, tenant_id=tenant, owner_user_id="test-owner")
     assert {c.chunk_id for c in result} == {cid_a, cid_b}
     assert [c.score for c in result] == [3, 3]
     expected_order = sorted([cid_a, cid_b])
@@ -161,7 +169,7 @@ async def test_top_k_caps_result_count(session: AsyncSession):
             session, document_id=doc, tenant_id=tenant, chunk_index=i,
             fingerprints=[1, 2, 3, 4, 5, 1000 + i],
         )
-    result = await retrieve_l1_candidates([1, 2, 3, 4, 5], session, top_k=3)
+    result = await retrieve_l1_candidates([1, 2, 3, 4, 5], session, top_k=3, tenant_id=tenant, owner_user_id="test-owner")
     assert len(result) == 3
 
 
@@ -179,12 +187,39 @@ async def test_tenant_scoping_filters_other_tenants(session: AsyncSession):
         fingerprints=[1, 2, 3],
     )
 
-    scoped = await retrieve_l1_candidates([1, 2, 3], session, tenant_id=tenant_a)
+    scoped = await retrieve_l1_candidates([1, 2, 3], session, tenant_id=tenant_a, owner_user_id="test-owner")
     assert len(scoped) == 1
     assert scoped[0].chunk_id == chunk_a
 
     unscoped = await retrieve_l1_candidates([1, 2, 3], session)
-    assert len(unscoped) == 2
+    assert all(item.chunk_id not in {chunk_a, chunk_b} for item in unscoped)
+
+
+
+async def test_same_tenant_scoping_filters_other_users(session: AsyncSession):
+    tenant = await _insert_tenant(session, "shared")
+    doc_a = await _insert_document(session, tenant, "user-a")
+    doc_b = await _insert_document(session, tenant, "user-b")
+
+    chunk_a = await _insert_chunk(
+        session, document_id=doc_a, tenant_id=tenant,
+        chunk_index=0, fingerprints=[11, 22, 33],
+    )
+    await _insert_chunk(
+        session, document_id=doc_b, tenant_id=tenant,
+        chunk_index=0, fingerprints=[11, 22, 33],
+    )
+
+    result_a = await retrieve_l1_candidates(
+        [11, 22, 33], session, tenant_id=tenant, owner_user_id="user-a"
+    )
+    result_b = await retrieve_l1_candidates(
+        [11, 22, 33], session, tenant_id=tenant, owner_user_id="user-b"
+    )
+
+    assert [item.chunk_id for item in result_a] == [chunk_a]
+    assert len(result_b) == 1
+    assert result_b[0].chunk_id != chunk_a
 
 
 async def test_determinism_repeated_calls(session: AsyncSession):
@@ -196,8 +231,8 @@ async def test_determinism_repeated_calls(session: AsyncSession):
             fingerprints=[1, 2, 3, 1000 + i, 2000 + i],
         )
     query = [1, 2, 3]
-    first = await retrieve_l1_candidates(query, session)
-    runs = [await retrieve_l1_candidates(query, session) for _ in range(4)]
+    first = await retrieve_l1_candidates(query, session, tenant_id=tenant, owner_user_id="test-owner")
+    runs = [await retrieve_l1_candidates(query, session, tenant_id=tenant, owner_user_id="test-owner") for _ in range(4)]
     assert all(run == first for run in runs)
 
 
@@ -219,7 +254,7 @@ async def test_score_correctness_engineered_overlaps(session: AsyncSession):
         session, document_id=doc, tenant_id=tenant, chunk_index=2,
         fingerprints=[10, 20, 30, 7777, 6666],
     )
-    result = await retrieve_l1_candidates(query, session)
+    result = await retrieve_l1_candidates(query, session, tenant_id=tenant, owner_user_id="test-owner")
     by_id = {c.chunk_id: c for c in result}
     assert by_id[five_overlap].score == 5
     assert by_id[three_overlap].score == 3

@@ -1,69 +1,53 @@
-"""Object storage for raw corpus uploads.
+"""Object storage for original corpus upload bytes.
 
-The extracted text lives in Postgres (`documents.extracted_text`); the
-*original* bytes are kept too, so a document can be re-extracted when the
-extractors improve (better PDF handling, OCR) without asking the user to
-re-upload. The byte store is abstracted behind `ObjectStorage` so the
-local-filesystem implementation can be swapped for an S3-compatible one
-without touching the ingestion or API code.
-
-`documents.source_uri` records the URI returned by `put`, so the row
-knows where its raw bytes live regardless of backend.
-
-Point `CORPUS_STORAGE_DIR` at a persistent volume for durable raw-byte
-storage; on an ephemeral disk a restart loses the raw bytes, which only
-costs the ability to re-extract later (the extracted text in Postgres is
-the durable artifact).
+Extracted text remains in Postgres. Original bytes can be stored locally
+for tests or in a private Supabase Storage bucket for deployment.
 """
-
 from __future__ import annotations
 
 import os
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Protocol
 
 
 class ObjectStorage(Protocol):
-    """Minimal blob store: write bytes under a key, read or delete them.
-
-    Keys are opaque to callers; the corpus path uses
-    ``f"{tenant_id}/{document_id}"`` so objects are partitioned by tenant
-    and named by the row that owns them.
-    """
+    """Minimal blob store interface."""
 
     def put(self, key: str, data: bytes) -> str:
-        """Store `data` under `key`; return a URI for `documents.source_uri`."""
+        """Store bytes and return the source URI."""
         ...
 
     def get(self, key: str) -> bytes:
-        """Read the bytes previously stored under `key`."""
+        """Read previously stored bytes."""
         ...
 
     def delete(self, key: str) -> None:
-        """Remove the object at `key`. Idempotent — a missing key is fine."""
+        """Delete an object; a missing object is acceptable."""
         ...
 
 
-class LocalFilesystemStorage:
-    """`ObjectStorage` backed by a directory tree under `root`.
+def _validate_key(key: str) -> str:
+    """Reject absolute paths and traversal attempts."""
+    if not key or "\\" in key:
+        raise ValueError("invalid storage key")
 
-    Disk writes are synchronous; uploads are capped well below a size
-    where that blocks the event loop meaningfully. An async S3-compatible
-    implementation of the same protocol can replace this for durable
-    deployments.
-    """
+    path = PurePosixPath(key)
+    if path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
+        raise ValueError("invalid storage key")
+
+    return path.as_posix()
+
+
+class LocalFilesystemStorage:
+    """ObjectStorage backed by a directory tree."""
 
     def __init__(self, root: Path | str) -> None:
-        self.root = Path(root)
+        self.root = Path(root).resolve()
 
     def _path(self, key: str) -> Path:
-        # Keys are server-generated (`tenant_id/document_id`), never user
-        # input, so there's no traversal vector — but normalize anyway so
-        # a future caller can't escape `root` with `..`.
-        path = (self.root / key).resolve()
-        root = self.root.resolve()
-        if not str(path).startswith(str(root)):
+        path = (self.root / _validate_key(key)).resolve()
+        if not path.is_relative_to(self.root):
             raise ValueError(f"key {key!r} escapes storage root")
         return path
 
@@ -80,12 +64,48 @@ class LocalFilesystemStorage:
         self._path(key).unlink(missing_ok=True)
 
 
-def _default_root() -> str:
-    """Local store root from `CORPUS_STORAGE_DIR`, else a temp subdir.
+class SupabaseStorage:
+    """ObjectStorage backed by a private Supabase Storage bucket."""
 
-    Read at call time (not import time) so tests can repoint it with an
-    env var without rebuilding the app.
-    """
+    def __init__(self, url: str, key: str, bucket: str) -> None:
+        from supabase import create_client
+
+        self.bucket_name = bucket
+        self.client = create_client(url, key)
+        self.bucket = self.client.storage.from_(bucket)
+
+    def put(self, key: str, data: bytes) -> str:
+        key = _validate_key(key)
+        try:
+            self.bucket.upload(
+                key,
+                data,
+                file_options={
+                    "content-type": "application/octet-stream",
+                    "upsert": "false",
+                },
+            )
+        except Exception as exc:
+            raise OSError(f"Supabase Storage upload failed: {exc}") from exc
+
+        return f"supabase://{self.bucket_name}/{key}"
+
+    def get(self, key: str) -> bytes:
+        key = _validate_key(key)
+        try:
+            return self.bucket.download(key)
+        except Exception as exc:
+            raise OSError(f"Supabase Storage download failed: {exc}") from exc
+
+    def delete(self, key: str) -> None:
+        key = _validate_key(key)
+        try:
+            self.bucket.remove([key])
+        except Exception as exc:
+            raise OSError(f"Supabase Storage delete failed: {exc}") from exc
+
+
+def _default_root() -> str:
     configured = os.environ.get("CORPUS_STORAGE_DIR")
     if configured:
         return configured
@@ -93,11 +113,19 @@ def _default_root() -> str:
 
 
 def get_object_storage() -> ObjectStorage:
-    """FastAPI dependency returning the configured object store.
+    """Return Supabase storage when configured; otherwise use local storage."""
+    url = os.environ.get("SUPABASE_URL")
+    key = (
+        os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+        or os.environ.get("SUPABASE_SECRET_KEY")
+    )
 
-    Today this is always the local-filesystem store rooted at
-    `CORPUS_STORAGE_DIR` (or a temp subdir). Deployments wanting object
-    storage override this dependency with an S3-backed implementation;
-    tests point `CORPUS_STORAGE_DIR` at a tmp dir.
-    """
+    if url or key:
+        if not url or not key:
+            raise RuntimeError(
+                "Both SUPABASE_URL and a Supabase server-side key are required"
+            )
+        bucket = os.environ.get("SUPABASE_STORAGE_BUCKET", "noplag-documents")
+        return SupabaseStorage(url, key, bucket)
+
     return LocalFilesystemStorage(_default_root())

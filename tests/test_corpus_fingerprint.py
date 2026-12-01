@@ -19,6 +19,8 @@ from noplag_engine.workflows.corpus import (
 )
 
 # Distinctive prose so winnowing fingerprints are unambiguous.
+TEST_OWNER_ID = "test-owner"
+
 SOURCE_TEXT = (
     "The aqueduct carried fresh water across sixty kilometres of arid country, "
     "its gradient falling a few centimetres for every hundred metres so the flow "
@@ -38,12 +40,12 @@ async def _seed_document(session, tenant_id, text, *, status="pending"):
     await session.execute(
         sql_text(
             "INSERT INTO documents "
-            "(id, tenant_id, extracted_text, char_length, source_type, "
+            "(id, tenant_id, owner_user_id, extracted_text, char_length, source_type, "
             " fingerprint_status) "
-            "VALUES (:id, :t, :x, :l, "
+            "VALUES (:id, :t, :u, :x, :l, "
             " CAST('user_upload' AS corpus_source_type), :s)"
         ),
-        {"id": doc_id, "t": tenant_id, "x": text, "l": len(text), "s": status},
+        {"id": doc_id, "t": tenant_id, "u": TEST_OWNER_ID, "x": text, "l": len(text), "s": status},
     )
     await session.commit()
     return doc_id
@@ -74,7 +76,7 @@ async def test_fingerprint_document_produces_chunks_and_flips_status(session):
     tenant_id = uuid4()
     doc_id = await _seed_document(session, tenant_id, SOURCE_TEXT)
 
-    result = await fingerprint_document(doc_id, session)
+    result = await fingerprint_document(doc_id, session, tenant_id=tenant_id, owner_user_id=TEST_OWNER_ID)
 
     assert result.chunk_count > 0
     assert result.fingerprint_count > 0
@@ -94,8 +96,8 @@ async def test_fingerprint_document_is_idempotent(session):
     tenant_id = uuid4()
     doc_id = await _seed_document(session, tenant_id, SOURCE_TEXT)
 
-    first = await fingerprint_document(doc_id, session)
-    second = await fingerprint_document(doc_id, session)
+    first = await fingerprint_document(doc_id, session, tenant_id=tenant_id, owner_user_id=TEST_OWNER_ID)
+    second = await fingerprint_document(doc_id, session, tenant_id=tenant_id, owner_user_id=TEST_OWNER_ID)
 
     # Re-run rebuilds cleanly — no duplicate chunks.
     assert second.chunk_count == first.chunk_count
@@ -106,7 +108,7 @@ async def test_fingerprint_document_empty_text_marks_failed(session):
     tenant_id = uuid4()
     doc_id = await _seed_document(session, tenant_id, "")
     with pytest.raises(ValueError):
-        await fingerprint_document(doc_id, session)
+        await fingerprint_document(doc_id, session, tenant_id=tenant_id, owner_user_id=TEST_OWNER_ID)
     assert await _status(session, doc_id) == "failed"
 
 
@@ -117,7 +119,7 @@ async def test_match_finds_corpus_overlap_and_excludes_self(session):
     tenant_id = uuid4()
     # Corpus document A.
     doc_a = await _seed_document(session, tenant_id, SOURCE_TEXT)
-    await fingerprint_document(doc_a, session)
+    await fingerprint_document(doc_a, session, tenant_id=tenant_id, owner_user_id=TEST_OWNER_ID)
 
     # Document B embeds a verbatim span of A between original filler.
     span = SOURCE_TEXT[40:280]
@@ -125,9 +127,9 @@ async def test_match_finds_corpus_overlap_and_excludes_self(session):
         "Here is a passage written entirely in my own words to open the essay. "
     )
     doc_b = await _seed_document(session, tenant_id, filler + span)
-    await fingerprint_document(doc_b, session)
+    await fingerprint_document(doc_b, session, tenant_id=tenant_id, owner_user_id=TEST_OWNER_ID)
 
-    matches = await match_against_corpus(doc_b, session, tenant_id=tenant_id)
+    matches = await match_against_corpus(doc_b, session, tenant_id=tenant_id, owner_user_id=TEST_OWNER_ID)
 
     matched_ids = {m.matched_document_id for m in matches}
     assert doc_a in matched_ids
@@ -142,9 +144,9 @@ async def test_match_finds_corpus_overlap_and_excludes_self(session):
 async def test_match_no_corpus_returns_empty(session):
     tenant_id = uuid4()
     doc_id = await _seed_document(session, tenant_id, SOURCE_TEXT)
-    await fingerprint_document(doc_id, session)
+    await fingerprint_document(doc_id, session, tenant_id=tenant_id, owner_user_id=TEST_OWNER_ID)
     # Only document in the corpus — excluding itself leaves nothing.
-    matches = await match_against_corpus(doc_id, session, tenant_id=tenant_id)
+    matches = await match_against_corpus(doc_id, session, tenant_id=tenant_id, owner_user_id=TEST_OWNER_ID)
     assert matches == []
 
 

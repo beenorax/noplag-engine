@@ -42,13 +42,13 @@ the candidate pool sizes we actually use (~2000 rows by O(tens) of
 fingerprints each). If profiling later shows it's a bottleneck, push the
 scoring into a stored function — the public API does not change.
 
-Tenant scoping
---------------
-When `tenant_id` is provided, results are restricted to chunks whose
-denormalized `chunks.tenant_id` matches, plus the platform-level corpus
-(tenant_id IS NULL). The denormalization keeps the predicate index-
-friendly without a join. When `tenant_id` is None, no tenant filter is
-applied (internal / cross-tenant use).
+Tenant and owner scoping
+------------------------
+When `tenant_id` is provided, results include the shared platform corpus
+(`chunks.tenant_id IS NULL`) and documents belonging to both that tenant
+and the authenticated `owner_user_id`. Tenant-scoped retrieval requires
+an owner ID. When `tenant_id` is None, retrieval is restricted to
+shared platform documents (`tenant_id IS NULL`).
 """
 
 from __future__ import annotations
@@ -171,16 +171,20 @@ class L1Candidate:
     fingerprint_count: int
 
 
-def _candidates_sql(*, tenant_id: UUID | None, exclude_document_id: UUID | None, limit: int) -> str:
+def _candidates_sql(*, tenant_id: UUID | None, owner_user_id: str | None, exclude_document_id: UUID | None, limit: int) -> str:
     sql = (
-        "SELECT id, document_id, fingerprints FROM chunks WHERE fingerprints && :query_fps"
+        "SELECT c.id, c.document_id, c.fingerprints FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.fingerprints && :query_fps"
     )
-    if tenant_id is not None:
-        # Own corpus plus the platform-level corpus (tenant_id IS NULL — the
-        # bulk-loaded sources), which every tenant matches against.
-        sql += " AND (tenant_id = :tenant_id OR tenant_id IS NULL)"
+    if tenant_id is None:
+        # Unscoped internal retrieval may access only the shared platform corpus.
+        sql += " AND c.tenant_id IS NULL"
+    else:
+        # Tenant retrieval includes shared platform sources and this user's corpus.
+        if not owner_user_id:
+            raise ValueError("owner_user_id is required for tenant-scoped retrieval")
+        sql += " AND (c.tenant_id IS NULL OR (c.tenant_id = :tenant_id AND d.owner_user_id = :owner_user_id))"
     if exclude_document_id is not None:
-        sql += " AND document_id != :exclude_document_id"
+        sql += " AND c.document_id != :exclude_document_id"
     return sql + f" LIMIT {int(limit)}"
 
 
@@ -190,6 +194,7 @@ async def retrieve_l1_candidates(
     *,
     top_k: int = 200,
     tenant_id: UUID | None = None,
+    owner_user_id: str | None = None,
     exclude_document_id: UUID | None = None,
 ) -> list[L1Candidate]:
     """Return top-K corpus chunks ranked by fingerprint-overlap cardinality.
@@ -206,9 +211,11 @@ async def retrieve_l1_candidates(
         Maximum candidates to return after Python-side scoring (default
         200 — tune against PAN-PC-11 in later eval iterations).
     tenant_id : UUID | None
-        When provided, restricts candidates to chunks belonging to that
-        tenant. When None (admin / internal use), no tenant filter is
-        applied.
+        When provided, restricts candidates to the shared platform corpus
+        and documents belonging to this tenant and owner.
+    owner_user_id : str | None
+        Required when tenant_id is provided; identifies the authenticated
+        owner whose private documents may be retrieved.
     exclude_document_id : UUID | None
         When provided, chunks belonging to this document are excluded.
         Used by `match_against_corpus` so a freshly fingerprinted
@@ -242,6 +249,7 @@ async def retrieve_l1_candidates(
         session,
         probe_fps,
         tenant_id=tenant_id,
+        owner_user_id=owner_user_id,
         exclude_document_id=exclude_document_id,
         limit=_BATCH_POOL_CAP,
     )
@@ -267,17 +275,20 @@ async def _execute_candidates(
     query_fps: list[int],
     *,
     tenant_id: UUID | None,
+    owner_user_id: str | None,
     exclude_document_id: UUID | None,
     limit: int,
 ):
     stmt = text(
         _candidates_sql(
-            tenant_id=tenant_id, exclude_document_id=exclude_document_id, limit=limit
+            tenant_id=tenant_id, owner_user_id=owner_user_id,
+            exclude_document_id=exclude_document_id, limit=limit
         )
     ).bindparams(bindparam("query_fps", type_=ARRAY(BigInteger)))
     params: dict[str, object] = {"query_fps": query_fps}
     if tenant_id is not None:
         params["tenant_id"] = tenant_id
+        params["owner_user_id"] = owner_user_id
     if exclude_document_id is not None:
         params["exclude_document_id"] = exclude_document_id
     return (await session.execute(stmt, params)).all()
@@ -289,6 +300,7 @@ async def retrieve_l1_candidates_batched(
     *,
     top_k: int = 200,
     tenant_id: UUID | None = None,
+    owner_user_id: str | None = None,
     exclude_document_id: UUID | None = None,
     batch_size: int = _BATCH_SIZE,
     stop_fingerprints: frozenset[int] | None = None,
@@ -328,6 +340,7 @@ async def retrieve_l1_candidates_batched(
             session,
             top_k=top_k,
             tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
             exclude_document_id=exclude_document_id,
         )
         for i, cands in batch.items():
@@ -342,6 +355,7 @@ async def retrieve_l1_batch(
     *,
     top_k: int = 200,
     tenant_id: UUID | None = None,
+    owner_user_id: str | None = None,
     exclude_document_id: UUID | None = None,
 ) -> dict[int, list[L1Candidate]]:
     """One corpus scan for a group of query chunks; candidates per chunk.
@@ -396,6 +410,7 @@ async def retrieve_l1_batch(
         session,
         union,
         tenant_id=tenant_id,
+        owner_user_id=owner_user_id,
         exclude_document_id=exclude_document_id,
         limit=pool,
     )

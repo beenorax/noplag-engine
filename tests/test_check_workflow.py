@@ -15,6 +15,8 @@ from noplag_engine.chunking import chunk_document
 from noplag_engine.fingerprinting import fingerprint
 from noplag_engine.workflows import CheckReport, run_check
 
+TEST_OWNER_ID = "test-owner"
+
 _INSERT_CHUNK_SQL = sql_text(
     "INSERT INTO chunks "
     "(id, document_id, tenant_id, chunk_index, char_start, char_end, "
@@ -44,6 +46,7 @@ async def _ingest_document(
     session: AsyncSession,
     tenant_id: UUID,
     text: str,
+    owner_user_id: str = TEST_OWNER_ID,
 ) -> UUID:
     """Insert a document + chunk it + fingerprint each chunk + persist.
 
@@ -53,10 +56,10 @@ async def _ingest_document(
     doc_id = uuid4()
     await session.execute(
         sql_text(
-            "INSERT INTO documents (id, tenant_id, char_length) "
-            "VALUES (:id, :tenant_id, :char_length)"
+            "INSERT INTO documents (id, tenant_id, owner_user_id, char_length) "
+            "VALUES (:id, :tenant_id, :owner_user_id, :char_length)"
         ),
-        {"id": doc_id, "tenant_id": tenant_id, "char_length": len(text)},
+        {"id": doc_id, "tenant_id": tenant_id, "owner_user_id": owner_user_id, "char_length": len(text)},
     )
     for chunk in chunk_document(text):
         fps = fingerprint(chunk.text)
@@ -116,7 +119,7 @@ async def test_exact_match_yields_one_source_high_similarity(session: AsyncSessi
     tenant = await _insert_tenant(session)
     doc_id = await _ingest_document(session, tenant, _PASSAGE)
 
-    report = await run_check(_PASSAGE, session, tenant_id=tenant)
+    report = await run_check(_PASSAGE, session, tenant_id=tenant, owner_user_id=TEST_OWNER_ID)
 
     assert len(report.sources) == 1
     source = report.sources[0]
@@ -152,7 +155,7 @@ async def test_two_distinct_sources_appear_sorted_desc(session: AsyncSession):
     # Bias the query toward passage_a (more of it) so we can assert order.
     query = passage_a + "  " + passage_b[: len(passage_b) // 2]
 
-    report = await run_check(query, session, tenant_id=tenant)
+    report = await run_check(query, session, tenant_id=tenant, owner_user_id=TEST_OWNER_ID)
 
     assert len(report.sources) == 2
     assert {s.source_document_id for s in report.sources} == {doc_a, doc_b}
@@ -168,7 +171,7 @@ async def test_cross_source_dedupe_counts_overlap_once(session: AsyncSession):
     doc_a = await _ingest_document(session, tenant, "alpha lead-in " + _PASSAGE)
     doc_b = await _ingest_document(session, tenant, "bravo lead-in " + _PASSAGE)
 
-    report = await run_check(_PASSAGE, session, tenant_id=tenant)
+    report = await run_check(_PASSAGE, session, tenant_id=tenant, owner_user_id=TEST_OWNER_ID)
 
     # Both sources should match the query.
     assert {s.source_document_id for s in report.sources} == {doc_a, doc_b}
@@ -196,12 +199,30 @@ async def test_tenant_scoping_isolates_other_tenants(session: AsyncSession):
     doc_a = await _ingest_document(session, tenant_a, _PASSAGE)
 
     # Querying as tenant B sees nothing.
-    report_b = await run_check(_PASSAGE, session, tenant_id=tenant_b)
+    report_b = await run_check(_PASSAGE, session, tenant_id=tenant_b, owner_user_id=TEST_OWNER_ID)
     assert report_b.sources == []
     assert report_b.total_matched_chars == 0
 
     # Querying as tenant A sees doc_a.
-    report_a = await run_check(_PASSAGE, session, tenant_id=tenant_a)
+    report_a = await run_check(_PASSAGE, session, tenant_id=tenant_a, owner_user_id=TEST_OWNER_ID)
+    assert len(report_a.sources) == 1
+    assert report_a.sources[0].source_document_id == doc_a
+
+
+async def test_user_scoping_isolates_users_within_same_tenant(session: AsyncSession):
+    tenant = await _insert_tenant(session)
+    doc_a = await _ingest_document(
+        session, tenant, _PASSAGE, owner_user_id="user-a"
+    )
+
+    report_b = await run_check(
+        _PASSAGE, session, tenant_id=tenant, owner_user_id="user-b"
+    )
+    assert report_b.sources == []
+
+    report_a = await run_check(
+        _PASSAGE, session, tenant_id=tenant, owner_user_id="user-a"
+    )
     assert len(report_a.sources) == 1
     assert report_a.sources[0].source_document_id == doc_a
 
@@ -210,9 +231,9 @@ async def test_determinism_repeated_calls(session: AsyncSession):
     tenant = await _insert_tenant(session)
     await _ingest_document(session, tenant, _PASSAGE)
 
-    first = await run_check(_PASSAGE, session, tenant_id=tenant)
+    first = await run_check(_PASSAGE, session, tenant_id=tenant, owner_user_id=TEST_OWNER_ID)
     runs = [
-        await run_check(_PASSAGE, session, tenant_id=tenant)
+        await run_check(_PASSAGE, session, tenant_id=tenant, owner_user_id=TEST_OWNER_ID)
         for _ in range(3)
     ]
     assert all(run == first for run in runs)

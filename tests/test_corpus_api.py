@@ -80,7 +80,7 @@ async def test_detail_round_trips_extracted_text(async_client, fixture):
 
 async def test_upload_persists_raw_bytes(async_client, _isolated_storage):
     doc = await _upload(async_client, TXT)
-    stored = _isolated_storage / str(DEFAULT_TENANT_ID) / doc["id"]
+    stored = _isolated_storage / str(DEFAULT_TENANT_ID) / "test-user" / doc["id"]
     assert stored.exists()
     assert stored.read_bytes() == (FIXTURES / "sample.txt").read_bytes()
 
@@ -105,7 +105,7 @@ async def test_list_paginates_caller_documents(async_client):
 
 async def test_delete_removes_row_and_object(async_client, _isolated_storage):
     doc = await _upload(async_client, TXT)
-    stored = _isolated_storage / str(DEFAULT_TENANT_ID) / doc["id"]
+    stored = _isolated_storage / str(DEFAULT_TENANT_ID) / "test-user" / doc["id"]
     assert stored.exists()
 
     res = await async_client.delete(f"/v1/corpus/documents/{doc['id']}")
