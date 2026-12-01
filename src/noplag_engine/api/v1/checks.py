@@ -697,7 +697,7 @@ async def _load_check(
 ):
     result = await session.execute(
         sql_text(
-            "SELECT id, tenant_id, status, stage, title, query_text_length, word_count, "
+            "SELECT id, tenant_id, owner_user_id, status, stage, title, query_text_length, word_count, "
             "  query_text, total_matched_chars, overall_similarity_pct, error_message, "
             "  coverage, coverage_reason, checked_chunks, total_chunks, "
             "  created_at, updated_at, completed_at "

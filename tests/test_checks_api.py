@@ -74,6 +74,7 @@ async def _insert_check(
     session: AsyncSession,
     *,
     tenant_id: UUID = DEFAULT_TENANT_ID,
+    owner_user_id: str = "test-user",
     status: str = "pending",
     title: str | None = None,
     query_text_length: int = 100,
@@ -93,15 +94,16 @@ async def _insert_check(
     await session.execute(
         sql_text(
             "INSERT INTO checks "
-            "(id, tenant_id, status, title, query_text_length, query_text, "
+            "(id, tenant_id, owner_user_id, status, title, query_text_length, query_text, "
             " word_count, source_count, total_matched_chars, "
             " overall_similarity_pct, error_message, completed_at, created_at) "
-            "VALUES (:id, :tenant_id, :status, :title, :qlen, :qtext, :wc, "
+            "VALUES (:id, :tenant_id, :owner_user_id, :status, :title, :qlen, :qtext, :wc, "
             "        :sc, :tmc, :osp, :err, :ca, COALESCE(:created_at, now()))"
         ),
         {
             "id": cid,
             "tenant_id": tenant_id,
+            "owner_user_id": owner_user_id,
             "status": status,
             "title": title,
             "qlen": query_text_length,
