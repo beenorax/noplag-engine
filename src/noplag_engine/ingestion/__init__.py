@@ -21,8 +21,8 @@ from noplag_engine.ingestion.extract import (
 from noplag_engine.ingestion.normalize import normalize_text
 from noplag_engine.ingestion.storage import (
     LocalFilesystemStorage,
-    SupabaseStorage,
     ObjectStorage,
+    SupabaseStorage,
     get_object_storage,
 )
 
@@ -30,9 +30,9 @@ __all__ = [
     "SUPPORTED_MIME_TYPES",
     "ExtractionFailed",
     "LocalFilesystemStorage",
-    "SupabaseStorage",
     "NoExtractableText",
     "ObjectStorage",
+    "SupabaseStorage",
     "UnsupportedMediaType",
     "extract_text",
     "get_object_storage",

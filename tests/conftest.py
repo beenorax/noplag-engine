@@ -102,7 +102,7 @@ async def async_client(session: AsyncSession):
     from httpx import ASGITransport, AsyncClient
 
     from noplag_engine.api.app import create_app
-    from noplag_engine.api.deps import Identity, DEFAULT_TENANT_ID, get_session, require_identity
+    from noplag_engine.api.deps import DEFAULT_TENANT_ID, Identity, get_session, require_identity
     from noplag_engine.db import dispose_engine
     from noplag_engine.workflows.progress import reset_for_tests
 

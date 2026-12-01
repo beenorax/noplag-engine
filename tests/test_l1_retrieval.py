@@ -182,7 +182,7 @@ async def test_tenant_scoping_filters_other_tenants(session: AsyncSession):
         session, document_id=doc_a, tenant_id=tenant_a, chunk_index=0,
         fingerprints=[1, 2, 3],
     )
-    await _insert_chunk(
+    chunk_b = await _insert_chunk(
         session, document_id=doc_b, tenant_id=tenant_b, chunk_index=0,
         fingerprints=[1, 2, 3],
     )
