@@ -49,6 +49,7 @@ async def _insert_document(
     session: AsyncSession,
     tenant_id: UUID = DEFAULT_TENANT_ID,
     *,
+    owner_user_id: str = "test-user",
     filename: str | None = None,
     source_url: str | None = None,
 ) -> UUID:
@@ -56,12 +57,14 @@ async def _insert_document(
     did = uuid4()
     await session.execute(
         sql_text(
-            "INSERT INTO documents (id, tenant_id, filename, source_url) "
-            "VALUES (:id, :tenant_id, :filename, :source_url)"
+            "INSERT INTO documents "
+            "(id, tenant_id, owner_user_id, filename, source_url) "
+            "VALUES (:id, :tenant_id, :owner_user_id, :filename, :source_url)"
         ),
         {
             "id": did,
             "tenant_id": tenant_id,
+            "owner_user_id": owner_user_id,
             "filename": filename,
             "source_url": source_url,
         },
