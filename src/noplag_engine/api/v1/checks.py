@@ -795,18 +795,7 @@ async def _run_check_in_background(
     owner_user_id: str,
     language: str,
 ) -> None:
-    """Execute the pipeline + persist results + emit progress.
-
-    Runs in a FastAPI BackgroundTask (post-response). Owns its own
-    session so the request's session lifetime doesn't matter. Wraps
-    everything in a try/except so any pipeline error lands in the row
-    as `status='failed'` rather than vanishing into the event loop.
-    """
-
-    # Persist the coarse stage on change so a status poller can show ordered
-    # progress without a live event stream. Fire-and-forget on the running
-    # loop; references are held so the tasks aren't GC'd mid-flight, and the
-    # persist itself carries a stage-order guard against out-of-order writes.
+    """Execute a check only after atomically claiming its pending row."""
     last_stage: dict[str, str | None] = {"v": None}
     stage_tasks: set[asyncio.Task] = set()
 
@@ -815,35 +804,65 @@ async def _run_check_in_background(
         if event.stage == last_stage["v"]:
             return
         last_stage["v"] = event.stage
-        task = asyncio.create_task(_persist_stage(check_id, tenant_id, owner_user_id, event.stage))
+        task = asyncio.create_task(
+            _persist_stage(check_id, tenant_id, owner_user_id, event.stage)
+        )
         stage_tasks.add(task)
         task.add_done_callback(stage_tasks.discard)
 
     sessionmaker = get_sessionmaker()
+    claimed = False
+
     try:
         async with sessionmaker() as session:
-            await _set_status(session, check_id, "running", tenant_id=tenant_id, owner_user_id=owner_user_id)
+            claimed = await _set_status(
+                session,
+                check_id,
+                "running",
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+            )
+            if not claimed:
+                logger.info("Skipping duplicate or non-pending check worker: %s", check_id)
+                return
+
             report = await run_check(
                 query_text,
                 session,
                 tenant_id=tenant_id,
                 owner_user_id=owner_user_id,
-            language=language,
+                language=language,
                 progress_callback=progress_callback,
                 time_budget_s=_BUDGET_S,
             )
 
-            await _persist_results(session, check_id, report, tenant_id=tenant_id, owner_user_id=owner_user_id)
-            await session.commit()
-    except Exception as exc:
-        logger.exception("check %s failed", check_id)
-        async with sessionmaker() as session:
-            await _set_status(
-                session, check_id, "failed", error_message=str(exc), tenant_id=tenant_id, owner_user_id=owner_user_id
+            if stage_tasks:
+                await asyncio.gather(*list(stage_tasks))
+
+            await _persist_results(
+                session,
+                check_id,
+                report,
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
             )
             await session.commit()
+
+    except Exception as exc:
+        logger.exception("check %s failed", check_id)
+        if claimed:
+            async with sessionmaker() as session:
+                await _set_status(
+                    session,
+                    check_id,
+                    "failed",
+                    error_message=str(exc),
+                    tenant_id=tenant_id,
+                    owner_user_id=owner_user_id,
+                )
     finally:
-        close_publisher(check_id)
+        if claimed:
+            close_publisher(check_id)
 
 
 async def _set_status(
@@ -854,26 +873,50 @@ async def _set_status(
     error_message: str | None = None,
     tenant_id: UUID,
     owner_user_id: str,
-) -> None:
-    if new_status == "failed":
-        await session.execute(
+) -> bool:
+    """Atomically claim pending checks and guard failure transitions."""
+    if new_status == "running":
+        result = await session.execute(
+            sql_text(
+                "UPDATE checks SET status = 'running' "
+                "WHERE id = :id AND tenant_id = :tenant_id "
+                "AND owner_user_id = :owner_user_id AND status = 'pending'"
+            ),
+            {
+                "id": check_id,
+                "tenant_id": tenant_id,
+                "owner_user_id": owner_user_id,
+            },
+        )
+    elif new_status == "failed":
+        result = await session.execute(
             sql_text(
                 "UPDATE checks SET status = 'failed', error_message = :err, "
                 "completed_at = :now WHERE id = :id AND tenant_id = :tenant_id "
-                "AND owner_user_id = :owner_user_id"
+                "AND owner_user_id = :owner_user_id AND status = 'running'"
             ),
-            {"id": check_id, "tenant_id": tenant_id, "owner_user_id": owner_user_id, "err": error_message, "now": datetime.now(UTC)},
+            {
+                "id": check_id,
+                "tenant_id": tenant_id,
+                "owner_user_id": owner_user_id,
+                "err": error_message,
+                "now": datetime.now(UTC),
+            },
         )
     else:
-        await session.execute(
-            sql_text("UPDATE checks SET status = :s WHERE id = :id AND tenant_id = :tenant_id AND owner_user_id = :owner_user_id"),
-            {"id": check_id, "tenant_id": tenant_id, "owner_user_id": owner_user_id, "s": new_status},
-        )
+        raise ValueError(f"Unsupported check status transition: {new_status}")
+
     await session.commit()
+    return result.rowcount == 1
 
 
 async def _persist_results(session, check_id, report, *, tenant_id: UUID, owner_user_id: str) -> None:
-    """Write per-source rows + flip check to 'complete' in one transaction."""
+    """Replace per-source rows + flip check to 'complete' in one transaction."""
+    await session.execute(
+        sql_text("DELETE FROM check_results WHERE check_id = :check_id"),
+        {"check_id": check_id},
+    )
+
     for source in report.sources:
         passages_json = [
             {
@@ -903,7 +946,7 @@ async def _persist_results(session, check_id, report, *, tenant_id: UUID, owner_
                 "passages": json.dumps(passages_json),
             },
         )
-    await session.execute(
+    result = await session.execute(
         sql_text(
             "UPDATE checks SET status = 'complete', "
             "  total_matched_chars = :tmc, "
@@ -914,7 +957,7 @@ async def _persist_results(session, check_id, report, *, tenant_id: UUID, owner_
             "  checked_chunks = :cc, "
             "  total_chunks = :tc, "
             "  completed_at = :now "
-            "WHERE id = :id AND tenant_id = :tenant_id AND owner_user_id = :owner_user_id"
+            "WHERE id = :id AND tenant_id = :tenant_id AND owner_user_id = :owner_user_id AND status = 'running'"
         ),
         {
             "id": check_id,
@@ -930,3 +973,5 @@ async def _persist_results(session, check_id, report, *, tenant_id: UUID, owner_
             "now": datetime.now(UTC),
         },
     )
+    if result.rowcount != 1:
+        raise RuntimeError("Check could not be completed because it is no longer running")
