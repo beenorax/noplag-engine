@@ -1,0 +1,59 @@
+name: Check Noplag Supabase Database
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  database-check:
+    name: Read-only database connectivity
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PostgreSQL driver
+        run: pip install "psycopg[binary]>=3.1"
+
+      - name: Verify database connection
+        env:
+          DATABASE_URL: ${{ secrets.NOPLAG_DATABASE_URL }}
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          import psycopg
+
+          url = os.environ.get("DATABASE_URL", "").strip()
+
+          if not url:
+              print("FAILED: NOPLAG_DATABASE_URL is missing.")
+              sys.exit(1)
+
+          url = url.replace(
+              "postgresql+psycopg://",
+              "postgresql://",
+              1,
+          )
+
+          try:
+              with psycopg.connect(url, connect_timeout=15) as conn:
+                  with conn.cursor() as cur:
+                      cur.execute("SELECT 1")
+                      result = cur.fetchone()[0]
+
+              if result != 1:
+                  raise RuntimeError("Unexpected database response")
+
+              print("SUCCESS: Supabase database connection verified.")
+              print("Read-only query SELECT 1 completed.")
+
+          except Exception as exc:
+              print(f"FAILED: Database connection error ({type(exc).__name__}).")
+              sys.exit(1)
+          PY
