@@ -30,3 +30,7 @@ eval/datasets/pan_pc_11/*.rar
 
 # Local corpus storage
 corpus-storage/
+
+# Local Ubuntu environment and temporary backups
+.venv-*/
+*.before-*
